@@ -239,10 +239,10 @@ async def perform_windows_login(
         page: Page = await context.new_page()
         page.set_default_timeout(timeout_sec * 1000)
 
-        # 1. 访问首页，建立自然会话上下文
+        # 1. 访问首页，建立自然会话上下文并触发进入登录
         try:
             await page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=35000)
-            await page.wait_for_timeout(1500)
+            await page.wait_for_timeout(2000)
         except Exception:
             pass
 
@@ -252,32 +252,46 @@ async def perform_windows_login(
         )
 
         start_wait = time.time()
-        while time.time() - start_wait < 25:
+        last_click_t = 0
+        while time.time() - start_wait < 45:
+            # 已经进入 auth.openai.com 登录页面并呈现邮箱输入框
             if await page.locator(email_input_sel).count() > 0 and await page.locator(email_input_sel).first.is_visible():
                 break
 
-            login_btn = page.locator('button:has-text("Log in"), button:has-text("登录"), [data-testid="login-button"], a:has-text("Log in"), a:has-text("登录")')
-            if await login_btn.count() > 0 and await login_btn.first.is_visible():
-                try:
-                    await login_btn.first.click()
-                    await page.wait_for_timeout(1500)
-                    if await page.locator(email_input_sel).count() > 0 and await page.locator(email_input_sel).first.is_visible():
-                        break
-                except Exception:
-                    pass
-
-            # 检查是否有 Cloudflare Turnstile 质询
+            # 检查是否有 Cloudflare Turnstile 质询，自动点击
             try:
                 cf_frame = page.frame_locator('iframe[src*="cloudflare.com"], iframe[src*="turnstile"]').first
                 cf_btn = cf_frame.locator('input[type="checkbox"], #challenge-stage, .ctp-checkbox-label')
                 if await cf_btn.count() > 0 and await cf_btn.first.is_visible():
                     await cf_btn.first.click()
+                    await page.wait_for_timeout(1000)
             except Exception:
                 pass
 
-            if time.time() - start_wait > 8 and "/auth" not in page.url:
+            # 若当前仍在 chatgpt.com 首页，每隔 2.5 秒尝试触发主登录按钮（优先顶部导航右上角按钮）
+            if "auth.openai.com" not in page.url and time.time() - last_click_t > 2.5:
+                last_click_t = time.time()
+                # 方式 A：JS 脚本精准点击右上角登录按钮
                 try:
-                    await page.goto("https://chatgpt.com/auth/login", wait_until="domcontentloaded", timeout=15000)
+                    await page.evaluate("""() => {
+                        const testidBtn = document.querySelector('[data-testid="login-button"]');
+                        if (testidBtn) { testidBtn.click(); return; }
+                        const buttons = Array.from(document.querySelectorAll('header button, button, a'));
+                        const target = buttons.find(b => b.textContent.trim() === '登录' || b.textContent.trim() === 'Log in');
+                        if (target) { target.click(); }
+                    }""")
+                except Exception:
+                    pass
+
+                # 方式 B：Playwright 原生点击
+                try:
+                    top_login = page.locator('[data-testid="login-button"], button:has-text("登录"), button:has-text("Log in")')
+                    cnt = await top_login.count()
+                    for idx in reversed(range(cnt)):
+                        btn = top_login.nth(idx)
+                        if await btn.is_visible():
+                            await btn.click(timeout=1000)
+                            break
                 except Exception:
                     pass
 
