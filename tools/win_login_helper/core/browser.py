@@ -242,7 +242,7 @@ async def perform_windows_login(
         # 1. 访问首页，建立自然会话上下文并触发进入登录
         try:
             await page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=35000)
-            await page.wait_for_timeout(2000)
+            await page.wait_for_timeout(2500)
         except Exception:
             pass
 
@@ -254,7 +254,7 @@ async def perform_windows_login(
         start_wait = time.time()
         last_click_t = 0
         while time.time() - start_wait < 45:
-            # 已经进入 auth.openai.com 登录页面并呈现邮箱输入框
+            # 已经进入登录页面并呈现邮箱输入框（无论是弹窗还是跳转页面）
             if await page.locator(email_input_sel).count() > 0 and await page.locator(email_input_sel).first.is_visible():
                 break
 
@@ -268,59 +268,55 @@ async def perform_windows_login(
             except Exception:
                 pass
 
-            # 若当前仍在 chatgpt.com 首页，每隔 2.5 秒尝试触发主登录按钮（优先顶部导航右上角按钮）
-            if "auth.openai.com" not in page.url and time.time() - last_click_t > 2.5:
+            # 若未弹出输入框，且当前仍在 chatgpt.com 首页，每隔 3.5 秒尝试单次点击主登录按钮（不重复双击，避免弹窗打开又被关闭）
+            if time.time() - last_click_t > 3.5:
                 last_click_t = time.time()
-                # 方式 A：JS 脚本精准点击右上角登录按钮
                 try:
-                    await page.evaluate("""() => {
-                        const testidBtn = document.querySelector('[data-testid="login-button"]');
-                        if (testidBtn) { testidBtn.click(); return; }
-                        const buttons = Array.from(document.querySelectorAll('header button, button, a'));
-                        const target = buttons.find(b => b.textContent.trim() === '登录' || b.textContent.trim() === 'Log in');
-                        if (target) { target.click(); }
-                    }""")
+                    # 优先点击右上角主登录按钮 (data-testid="login-button")
+                    top_login = page.locator('[data-testid="login-button"]').first
+                    if await top_login.count() > 0 and await top_login.is_visible():
+                        await top_login.click(timeout=2000)
+                    else:
+                        hdr_btn = page.locator('header button:text-is("登录"), header button:text-is("Log in"), button:text-is("登录"), button:text-is("Log in")').first
+                        if await hdr_btn.count() > 0 and await hdr_btn.is_visible():
+                            await hdr_btn.click(timeout=2000)
                 except Exception:
                     pass
 
-                # 方式 B：Playwright 原生点击
-                try:
-                    top_login = page.locator('[data-testid="login-button"], button:has-text("登录"), button:has-text("Log in")')
-                    cnt = await top_login.count()
-                    for idx in reversed(range(cnt)):
-                        btn = top_login.nth(idx)
-                        if await btn.is_visible():
-                            await btn.click(timeout=1000)
-                            break
-                except Exception:
-                    pass
-
-            await page.wait_for_timeout(800)
+            await page.wait_for_timeout(1000)
 
         if not (await page.locator(email_input_sel).count() > 0 and await page.locator(email_input_sel).first.is_visible()):
             raise RuntimeError(f"未找到邮箱输入框，当前页面: {page.url} (title={await page.title()})")
 
-        # 2. 填写邮箱并单次触发提交（加入拟人化停顿，且严格排除 Google/Apple 等第三方按钮）
+        # 2. 填写邮箱并单次触发提交（加入拟人化停顿，且严格局限于弹窗/表单内部，绝不误点遮罩层或第三方按钮）
         email_input = page.locator(email_input_sel).first
         await page.wait_for_timeout(1000)
         await email_input.fill(email)
         await page.wait_for_timeout(1500)
 
-        submit_btn = page.locator('button[type="submit"], button:text-is("继续"), button:text-is("Continue")')
         clicked = False
-        cnt = await submit_btn.count()
-        for idx in range(cnt):
-            btn = submit_btn.nth(idx)
-            if await btn.is_visible():
-                txt = (await btn.text_content() or "").strip()
-                if any(sso in txt for sso in ("Google", "Apple", "电话", "Phone", "发送消息")):
-                    continue
-                await btn.click()
-                clicked = True
-                break
+        try:
+            # 严格在当前输入框所在的表单或弹窗容器内查找“继续”按钮，杜绝误点背景遮罩或第三方SSO
+            scoped_container = email_input.locator('xpath=ancestor::form | ancestor::div[@role="dialog"] | ancestor::div[contains(@class, "modal")]').first
+            if await scoped_container.count() > 0:
+                submit_btn = scoped_container.locator('button[type="submit"], button:text-is("继续"), button:text-is("Continue")')
+                cnt = await submit_btn.count()
+                for idx in range(cnt):
+                    btn = submit_btn.nth(idx)
+                    if await btn.is_visible():
+                        txt = (await btn.text_content() or "").strip()
+                        if any(sso in txt for sso in ("Google", "Apple", "电话", "Phone", "发送消息")):
+                            continue
+                        await btn.click()
+                        clicked = True
+                        break
+        except Exception:
+            pass
+
         if not clicked:
             try:
                 await email_input.press("Enter")
+                clicked = True
             except Exception:
                 pass
         await page.wait_for_timeout(2000)
@@ -358,24 +354,30 @@ async def perform_windows_login(
         if not (await page.locator(password_input_sel).count() > 0 and await page.locator(password_input_sel).first.is_visible()):
             raise RuntimeError(f"未找到密码输入框，当前页面: {page.url} (title={await page.title()})")
 
-        # 4. 填写密码并单次触发提交（加入拟人化停顿，杜绝 400 Route Error）
+        # 4. 填写密码并单次触发提交（严格局限于密码容器内，杜绝误触与 400 Route Error）
         password_input = page.locator(password_input_sel).first
         await page.wait_for_timeout(1000)
         await password_input.fill(password)
         await page.wait_for_timeout(1500)
 
-        submit_btn = page.locator('button[type="submit"], button:text-is("继续"), button:text-is("Continue"), button:text-is("登录"), button:text-is("Log in"), button[name="action"][value="default"]')
         clicked = False
-        cnt = await submit_btn.count()
-        for idx in range(cnt):
-            btn = submit_btn.nth(idx)
-            if await btn.is_visible():
-                txt = (await btn.text_content() or "").strip()
-                if any(sso in txt for sso in ("Google", "Apple", "电话", "Phone", "发送消息")):
-                    continue
-                await btn.click()
-                clicked = True
-                break
+        try:
+            scoped_container = password_input.locator('xpath=ancestor::form | ancestor::div[@role="dialog"] | ancestor::div[contains(@class, "modal")]').first
+            if await scoped_container.count() > 0:
+                submit_btn = scoped_container.locator('button[type="submit"], button:text-is("继续"), button:text-is("Continue"), button:text-is("登录"), button:text-is("Log in")')
+                cnt = await submit_btn.count()
+                for idx in range(cnt):
+                    btn = submit_btn.nth(idx)
+                    if await btn.is_visible():
+                        txt = (await btn.text_content() or "").strip()
+                        if any(sso in txt for sso in ("Google", "Apple", "电话", "Phone", "发送消息")):
+                            continue
+                        await btn.click()
+                        clicked = True
+                        break
+        except Exception:
+            pass
+
         if not clicked:
             try:
                 await password_input.press("Enter")
@@ -423,7 +425,7 @@ async def perform_windows_login(
                     raise
             await page.wait_for_timeout(600)
 
-        # 6. 处理 2FA 验证码（加入拟人化停顿）
+        # 6. 处理 2FA 验证码（加入拟人化停顿，并在当前表单内提交）
         if mfa_needed:
             if not two_factor_secret:
                 raise RuntimeError("该账号已开启 2FA 双重认证，但卡密中未提供 2FA 密钥")
@@ -433,18 +435,24 @@ async def perform_windows_login(
             await otp_input.fill(totp)
             await page.wait_for_timeout(1500)
 
-            submit_loc = page.locator('button[type="submit"], button:text-is("继续"), button:text-is("Continue"), button:text-is("验证"), button:text-is("Verify")')
             clicked = False
-            cnt = await submit_loc.count()
-            for idx in range(cnt):
-                btn = submit_loc.nth(idx)
-                if await btn.is_visible():
-                    txt = (await btn.text_content() or "").strip()
-                    if any(sso in txt for sso in ("Google", "Apple", "电话", "Phone", "发送消息")):
-                        continue
-                    await btn.click()
-                    clicked = True
-                    break
+            try:
+                scoped_container = otp_input.locator('xpath=ancestor::form | ancestor::div[@role="dialog"] | ancestor::div[contains(@class, "modal")]').first
+                if await scoped_container.count() > 0:
+                    submit_loc = scoped_container.locator('button[type="submit"], button:text-is("继续"), button:text-is("Continue"), button:text-is("验证"), button:text-is("Verify")')
+                    cnt = await submit_loc.count()
+                    for idx in range(cnt):
+                        btn = submit_loc.nth(idx)
+                        if await btn.is_visible():
+                            txt = (await btn.text_content() or "").strip()
+                            if any(sso in txt for sso in ("Google", "Apple", "电话", "Phone", "发送消息")):
+                                continue
+                            await btn.click()
+                            clicked = True
+                            break
+            except Exception:
+                pass
+
             if not clicked:
                 try:
                     await otp_input.press("Enter")
