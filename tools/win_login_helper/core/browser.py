@@ -300,19 +300,20 @@ async def perform_windows_login(
         if not (await page.locator(email_input_sel).count() > 0 and await page.locator(email_input_sel).first.is_visible()):
             raise RuntimeError(f"未找到邮箱输入框，当前页面: {page.url} (title={await page.title()})")
 
-        # 2. 填写邮箱并单次触发提交（避免并发冲突）
+        # 2. 填写邮箱并单次触发提交（加入拟人化停顿，且严格排除 Google/Apple 等第三方按钮）
         email_input = page.locator(email_input_sel).first
+        await page.wait_for_timeout(1000)
         await email_input.fill(email)
-        await page.wait_for_timeout(500)
+        await page.wait_for_timeout(1500)
 
-        submit_btn = page.locator('button:has-text("继续"), button:has-text("Continue"), button[type="submit"]')
+        submit_btn = page.locator('button[type="submit"], button:text-is("继续"), button:text-is("Continue")')
         clicked = False
         cnt = await submit_btn.count()
         for idx in range(cnt):
             btn = submit_btn.nth(idx)
             if await btn.is_visible():
-                aria = (await btn.get_attribute("aria-label") or "").strip()
-                if "发送消息" in aria:
+                txt = (await btn.text_content() or "").strip()
+                if any(sso in txt for sso in ("Google", "Apple", "电话", "Phone", "发送消息")):
                     continue
                 await btn.click()
                 clicked = True
@@ -322,6 +323,7 @@ async def perform_windows_login(
                 await email_input.press("Enter")
             except Exception:
                 pass
+        await page.wait_for_timeout(2000)
 
         # 3. 等待密码输入框
         password_input_sel = 'input[type="password"], input[name="password"], input[name="current-password"]'
@@ -356,19 +358,20 @@ async def perform_windows_login(
         if not (await page.locator(password_input_sel).count() > 0 and await page.locator(password_input_sel).first.is_visible()):
             raise RuntimeError(f"未找到密码输入框，当前页面: {page.url} (title={await page.title()})")
 
-        # 4. 填写密码并单次触发提交（彻底根除重复提交引发的 400 Route Error）
+        # 4. 填写密码并单次触发提交（加入拟人化停顿，杜绝 400 Route Error）
         password_input = page.locator(password_input_sel).first
+        await page.wait_for_timeout(1000)
         await password_input.fill(password)
-        await page.wait_for_timeout(600)
+        await page.wait_for_timeout(1500)
 
-        submit_btn = page.locator('button[type="submit"], button:has-text("继续"), button:has-text("Continue"), button:has-text("登录"), button:has-text("Log in"), button[name="action"][value="default"]')
+        submit_btn = page.locator('button[type="submit"], button:text-is("继续"), button:text-is("Continue"), button:text-is("登录"), button:text-is("Log in"), button[name="action"][value="default"]')
         clicked = False
         cnt = await submit_btn.count()
         for idx in range(cnt):
             btn = submit_btn.nth(idx)
             if await btn.is_visible():
-                aria = (await btn.get_attribute("aria-label") or "").strip()
-                if "发送消息" in aria:
+                txt = (await btn.text_content() or "").strip()
+                if any(sso in txt for sso in ("Google", "Apple", "电话", "Phone", "发送消息")):
                     continue
                 await btn.click()
                 clicked = True
@@ -378,6 +381,7 @@ async def perform_windows_login(
                 await password_input.press("Enter")
             except Exception:
                 pass
+        await page.wait_for_timeout(2000)
 
         # 5. 等待 2FA 界面或直接跳转成功
         otp_sel = (
@@ -419,23 +423,24 @@ async def perform_windows_login(
                     raise
             await page.wait_for_timeout(600)
 
-        # 6. 处理 2FA 验证码
+        # 6. 处理 2FA 验证码（加入拟人化停顿）
         if mfa_needed:
             if not two_factor_secret:
                 raise RuntimeError("该账号已开启 2FA 双重认证，但卡密中未提供 2FA 密钥")
+            await page.wait_for_timeout(1000)
             totp = compute_totp(two_factor_secret)
             otp_input = page.locator(otp_sel).first
             await otp_input.fill(totp)
-            await page.wait_for_timeout(500)
+            await page.wait_for_timeout(1500)
 
-            submit_loc = page.locator('button[type="submit"], button:has-text("继续"), button:has-text("Continue"), button:has-text("验证"), button:has-text("Verify")')
+            submit_loc = page.locator('button[type="submit"], button:text-is("继续"), button:text-is("Continue"), button:text-is("验证"), button:text-is("Verify")')
             clicked = False
             cnt = await submit_loc.count()
             for idx in range(cnt):
                 btn = submit_loc.nth(idx)
                 if await btn.is_visible():
-                    aria = (await btn.get_attribute("aria-label") or "").strip()
-                    if "发送消息" in aria:
+                    txt = (await btn.text_content() or "").strip()
+                    if any(sso in txt for sso in ("Google", "Apple", "电话", "Phone", "发送消息")):
                         continue
                     await btn.click()
                     clicked = True
@@ -445,6 +450,7 @@ async def perform_windows_login(
                     await otp_input.press("Enter")
                 except Exception:
                     pass
+            await page.wait_for_timeout(2500)
 
         # 7. 等待完全进入 ChatGPT 主界面
         start_t = time.time()
