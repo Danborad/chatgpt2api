@@ -110,25 +110,35 @@ async def main() -> None:
 
     console.print(f"\n[bold]2. 卡密解析完成：共识别到 [green]{len(parsed_accounts)}[/green] 个待登录账号。[/bold]")
 
-    # 3. 查重排重
-    console.print("\n[bold]3. 正在比对服务器已存在账号，自动排重...[/bold]")
-    existing_emails = dispatcher.get_global_existing_emails()
-    console.print(f"服务器端目前共记录有效账号：[cyan]{len(existing_emails)}[/cyan] 个")
+    # 3. 查重排重与 RT 状态核验
+    force_rt_mode = config.get("force_relogin_rt", True)
+    console.print(f"\n[bold]3. 正在比对服务器已存在账号，智能核验排重与 RT 状态 (强制换取永久RT: {force_rt_mode})...[/bold]")
+    existing_map = dispatcher.get_global_existing_accounts_map()
+    console.print(f"服务器端目前共记录有效账号：[cyan]{len(existing_map)}[/cyan] 个")
 
     pending_accounts: list[dict] = []
     skipped_count = 0
     for acc in parsed_accounts:
-        if acc["email"].lower() in existing_emails:
-            skipped_count += 1
-            console.print(f"  [dim]- [跳过已有账号] {acc['email']}[/dim]")
+        email_lower = acc["email"].lower()
+        acc_info = existing_map.get(email_lower)
+        if acc_info:
+            rt_status = acc_info.get("refresh_token_status")
+            can_refresh = acc_info.get("can_refresh")
+            need_rt = (rt_status in ("missing", "invalid", None)) or (not can_refresh)
+            if need_rt and force_rt_mode:
+                console.print(f"  [bold yellow]★ [检测到已有账号 RT 缺失/失效，纳入重登换取永久 RT 队列]: {acc['email']}[/bold yellow]")
+                pending_accounts.append(acc)
+            else:
+                skipped_count += 1
+                console.print(f"  [dim]- [跳过已有且 RT 正常的账号] {acc['email']}[/dim]")
         else:
             pending_accounts.append(acc)
 
     if skipped_count > 0:
-        console.print(f"[yellow]已自动跳过 {skipped_count} 个已在系统中存在的账号。[/yellow]")
+        console.print(f"[yellow]已自动跳过 {skipped_count} 个已具备有效 RT 的账号。[/yellow]")
 
     if not pending_accounts:
-        console.print("[bold green]太棒了！所有提交的账号均已在系统中正常存在，无需重复登录！[/bold green]")
+        console.print("[bold green]太棒了！所有提交的账号均已在系统中正常存在且具备有效 RT，无需重复登录！[/bold green]")
         return
 
     console.print(f"本次将执行真实登录与授权入库：[bold green]{len(pending_accounts)}[/bold green] 个账号。")
@@ -165,9 +175,9 @@ async def main() -> None:
             console.print(f"[bold cyan][{idx}/{len(pending_accounts)}] 正在处理账号:[/bold cyan] [yellow]{email}[/yellow]")
             console.print(f"  分发目标服务器: [blue]{target_server.name}[/blue] ({target_server.base_url})")
 
-            # 若卡密中自带 Access Token (JWT)，优先直接入库（免开浏览器，0秒极速完成）
-            if item.get("access_token"):
-                console.print("  [dim]检测到卡密自带 Access Token，正在尝试免开浏览器极速直连入库...[/dim]")
+            # 仅当未开启强制换取永久 RT，且卡密中自带 Access Token 时，才走 0 秒极速直连入库
+            if item.get("access_token") and not force_rt_mode:
+                console.print("  [dim]未开启强制换取 RT，正在尝试免开浏览器极速直连入库卡密自带 AT...[/dim]")
                 direct_payload = {
                     "email": email,
                     "password": pwd,
@@ -178,10 +188,10 @@ async def main() -> None:
                 }
                 ok, push_msg = target_server.push_account(direct_payload)
                 if ok:
-                    console.print(f"  [bold green]★ 自带 AT 极速入库成功: {push_msg} (0 秒)[/bold green]")
+                    console.print(f"  [bold green]★ 自带 AT 极速入库成功: {push_msg} (0 秒，注: 无 RT 无法自动续期)[/bold green]")
                     success_count += 1
                     continue
-                console.print(f"  [yellow]自带 AT 入库未通过 ({push_msg})，自动降级启动浏览器重新登录换取新 Token...[/yellow]")
+                console.print(f"  [yellow]自带 AT 入库未通过 ({push_msg})，自动转入启动浏览器登录授权...[/yellow]")
 
             logged_payload = None
             last_err = ""
@@ -216,7 +226,9 @@ async def main() -> None:
                 console.print("  [green]✓ 浏览器登录授权成功，正在上传至 ChatGPT2API 服务端...[/green]")
                 ok, push_msg = target_server.push_account(logged_payload)
                 if ok:
-                    console.print(f"  [bold green]★ 成功入库: {push_msg}[/bold green]")
+                    has_rt = bool(logged_payload.get("refresh_token"))
+                    rt_tag = "[永久 RT 已激活 (可自动续期)]" if has_rt else "[未获取到 RT (仅 AT)]"
+                    console.print(f"  [bold green]★ 成功入库: {push_msg} | {rt_tag} (Plan: {logged_payload.get('plan_type')})[/bold green]")
                     success_count += 1
                 else:
                     console.print(f"  [bold red]✗ 服务端入库失败: {push_msg}[/bold red]")

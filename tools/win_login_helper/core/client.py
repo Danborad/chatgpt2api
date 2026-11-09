@@ -41,9 +41,9 @@ class ChatGPT2APIClient:
         except Exception as exc:
             return False, f"连接失败: {exc}"
 
-    def fetch_existing_emails(self) -> set[str]:
-        """分页获取服务器中已有的全部账号邮箱（小写），用于本地查重。"""
-        existing = set()
+    def fetch_existing_accounts_map(self) -> dict[str, dict[str, Any]]:
+        """分页获取服务器中已有的全部账号信息映射 {email_lowercase: summary_dict}。"""
+        existing: dict[str, dict[str, Any]] = {}
         page = 1
         page_size = 500
 
@@ -59,14 +59,18 @@ class ChatGPT2APIClient:
                     break
 
                 data = resp.json() or {}
-                accounts = data.get("accounts") or []
-                for acc in accounts:
+                items = data.get("items") or data.get("accounts") or []
+                for acc in items:
                     email = str(acc.get("email") or "").strip().lower()
                     if email:
-                        existing.add(email)
+                        existing[email] = {
+                            "id": acc.get("id"),
+                            "refresh_token_status": acc.get("refresh_token_status"),
+                            "can_refresh": bool(acc.get("can_refresh_access_token")),
+                        }
 
                 total = int(data.get("total") or 0)
-                if len(existing) >= total or not accounts:
+                if len(existing) >= total or not items:
                     break
 
                 page += 1
@@ -74,6 +78,10 @@ class ChatGPT2APIClient:
                 break
 
         return existing
+
+    def fetch_existing_emails(self) -> set[str]:
+        """分页获取服务器中已有的全部账号邮箱（小写），用于本地查重。"""
+        return set(self.fetch_existing_accounts_map().keys())
 
     def push_account(
         self,

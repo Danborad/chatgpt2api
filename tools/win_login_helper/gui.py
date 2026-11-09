@@ -144,17 +144,20 @@ class LoginHelperGUI(tk.Tk):
         opt_frame.pack(fill=tk.X, pady=4)
         ttk.Label(opt_frame, text="浏览器:").pack(side=tk.LEFT)
         self.var_channel = tk.StringVar(value="msedge")
-        combo_browser = ttk.Combobox(opt_frame, textvariable=self.var_channel, state="readonly", width=10, values=["msedge", "chrome", "chromium"])
-        combo_browser.pack(side=tk.LEFT, padx=5)
+        combo_browser = ttk.Combobox(opt_frame, textvariable=self.var_channel, state="readonly", width=9, values=["msedge", "chrome", "chromium"])
+        combo_browser.pack(side=tk.LEFT, padx=3)
 
         self.var_headless = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opt_frame, text="后台静默(无头)", variable=self.var_headless).pack(side=tk.LEFT, padx=8)
+        ttk.Checkbutton(opt_frame, text="后台静默", variable=self.var_headless).pack(side=tk.LEFT, padx=5)
+
+        self.var_force_relogin_rt = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_frame, text="强制登录换取永久RT(推荐自动续期)", variable=self.var_force_relogin_rt).pack(side=tk.LEFT, padx=5)
 
         self.var_filter_existing = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opt_frame, text="自动过滤已有账号", variable=self.var_filter_existing).pack(side=tk.LEFT, padx=8)
+        ttk.Checkbutton(opt_frame, text="自动排重", variable=self.var_filter_existing).pack(side=tk.LEFT, padx=5)
 
         # 2. 卡密文本区
-        card_group = ttk.LabelFrame(left_frame, text="待登录卡密（一行一个：账号----密码----2FA密钥）", padding=8)
+        card_group = ttk.LabelFrame(left_frame, text="待登录卡密（支持 账号----密码----2FA 或 账号----密码----2FA----AT）", padding=8)
         card_group.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
         self.txt_accounts = scrolledtext.ScrolledText(card_group, wrap=tk.NONE, font=("Consolas", 9), height=10)
@@ -294,6 +297,7 @@ class LoginHelperGUI(tk.Tk):
         b_cfg = cfg.get("browser", {})
         self.var_channel.set(b_cfg.get("channel", "msedge"))
         self.var_headless.set(bool(b_cfg.get("headless", False)))
+        self.var_force_relogin_rt.set(bool(cfg.get("force_relogin_rt", True)))
 
         # 加载服务器列表
         self._refresh_servers_tree()
@@ -407,6 +411,7 @@ class LoginHelperGUI(tk.Tk):
         b_cfg["channel"] = self.var_channel.get()
         b_cfg["headless"] = self.var_headless.get()
         self.config_data["browser"] = b_cfg
+        self.config_data["force_relogin_rt"] = self.var_force_relogin_rt.get()
         save_config(self.config_data)
 
         if specific_items is not None:
@@ -471,26 +476,36 @@ class LoginHelperGUI(tk.Tk):
             tag = "正常" if ok else "离线"
             self._log(f"  节点 [{client.name}]: {tag} ({msg})")
 
-        # 自动排重检查
+        # 自动排重检查与 RT 状态智能核验
         pending_list: list[dict] = []
+        force_rt_mode = self.var_force_relogin_rt.get()
         if self.var_filter_existing.get():
-            self._log(">>> 2. 正在向服务器拉取已有账号，执行查重排重...")
-            existing_emails = dispatcher.get_global_existing_emails()
-            self._log(f"  各服务器当前共记录已有账号: {len(existing_emails)} 个")
+            self._log(">>> 2. 正在向服务器拉取已有账号，智能核验排重与 RT 状态...")
+            existing_map = dispatcher.get_global_existing_accounts_map()
+            self._log(f"  各服务器当前共记录已有账号: {len(existing_map)} 个")
             for acc in raw_accounts:
-                if acc["email"].lower() in existing_emails:
-                    self._log(f"  [自动跳过已有账号]: {acc['email']}")
+                email_lower = acc["email"].lower()
+                acc_info = existing_map.get(email_lower)
+                if acc_info:
+                    rt_status = acc_info.get("refresh_token_status")
+                    can_refresh = acc_info.get("can_refresh")
+                    need_rt = (rt_status in ("missing", "invalid", None)) or (not can_refresh)
+                    if need_rt and force_rt_mode:
+                        self._log(f"  [检测到账号已存在但 RT 缺失/失效，纳入重登换取永久 RT 队列]: {acc['email']}")
+                        pending_list.append(acc)
+                    else:
+                        self._log(f"  [自动跳过已有且 RT 正常的账号]: {acc['email']}")
                 else:
                     pending_list.append(acc)
         else:
             pending_list = raw_accounts
 
         if not pending_list:
-            self._log("全部账号均已在系统中正常存在，无需重复登录！")
+            self._log("全部账号均已在系统中正常存在且具备有效 RT，无需重复登录！")
             self.ui_queue.put(("finish", {"success": 0, "failed": 0}))
             return
 
-        self._log(f">>> 3. 排重完成，本次待执行登录入库: {len(pending_list)} 个账号")
+        self._log(f">>> 3. 筛选完成，本次待执行登录入库: {len(pending_list)} 个账号")
 
         # 初始化前端表格
         table_init_data = []
@@ -525,10 +540,10 @@ class LoginHelperGUI(tk.Tk):
                 target_server = dispatcher.pick_next_server()
                 iid = item["id"]
 
-                # 若卡密自带 Access Token，优先免开浏览器极速直连入库
-                if item.get("access_token"):
-                    self.ui_queue.put(("table_update", (iid, "极速入库", "检测到自带有效 AT，免开浏览器上传中...")))
-                    self._log(f"[{idx}/{len(pending_list)}] {email} -> 目标: [{target_server.name}] (检测到自带 AT，免开浏览器极速入库...)")
+                # 若用户未勾选“强制换取永久 RT”，且卡密自带 Access Token，执行 0 秒极速直入
+                if item.get("access_token") and not force_rt_mode:
+                    self.ui_queue.put(("table_update", (iid, "极速入库", "免开浏览器直接上传自带 AT (无RT)...")))
+                    self._log(f"[{idx}/{len(pending_list)}] {email} -> 目标: [{target_server.name}] (未勾选强制换取RT，使用卡密自带 AT 极速入库...)")
                     direct_payload = {
                         "email": email,
                         "password": pwd,
@@ -539,17 +554,17 @@ class LoginHelperGUI(tk.Tk):
                     }
                     ok, push_msg = target_server.push_account(direct_payload)
                     if ok:
-                        self._log(f"  ✓ 自带 AT 极速入库成功 (0 秒) -> [{target_server.name}]")
-                        self.ui_queue.put(("table_update", (iid, "✓ 成功", "自带 AT 极速入库成功 (0 秒)")))
+                        self._log(f"  ✓ 自带 AT 极速入库成功 (0 秒) -> [{target_server.name}] (注: 无 RT 无法自动续期)")
+                        self.ui_queue.put(("table_update", (iid, "✓ 成功", "自带 AT 入库 (无RT)")))
                         success_count += 1
                         self.ui_queue.put(("progress", (len(pending_list), idx, success_count, failed_count)))
                         await asyncio.sleep(0.1)
                         continue
                     else:
-                        self._log(f"  [提示] 自带 AT 入库未通过 ({push_msg})，自动降级拉起浏览器重新登录授权...")
+                        self._log(f"  [提示] 自带 AT 入库未通过 ({push_msg})，自动转入浏览器登录授权...")
 
-                self.ui_queue.put(("table_update", (iid, "登录中", f"正在使用 {browser_cfg.get('channel', 'msedge')} 登录...")))
-                self._log(f"[{idx}/{len(pending_list)}] 正在登录: {email} -> 目标服务器: [{target_server.name}]")
+                self.ui_queue.put(("table_update", (iid, "登录中", f"正在使用 {browser_cfg.get('channel', 'msedge')} 登录换取永久 RT...")))
+                self._log(f"[{idx}/{len(pending_list)}] 正在执行浏览器登录: {email} -> 换取永久 RT (自动续期)")
 
                 logged_payload = None
                 last_err = ""
@@ -583,8 +598,10 @@ class LoginHelperGUI(tk.Tk):
                     self.ui_queue.put(("table_update", (iid, "上传中", "授权成功，正在推送至服务端...")))
                     ok, push_msg = target_server.push_account(logged_payload)
                     if ok:
-                        self._log(f"  ✓ 成功登录并已入库至 [{target_server.name}] (Plan: {logged_payload.get('plan_type')})")
-                        self.ui_queue.put(("table_update", (iid, "✓ 成功", f"入库成功 (Plan: {logged_payload.get('plan_type')})")))
+                        has_rt = bool(logged_payload.get("refresh_token"))
+                        rt_tag = "永久 RT 已激活 (可自动续期)" if has_rt else "未获取到 RT (仅 AT)"
+                        self._log(f"  ✓ 账号 {email} 成功入库至 [{target_server.name}] | {rt_tag} (Plan: {logged_payload.get('plan_type')})")
+                        self.ui_queue.put(("table_update", (iid, "✓ 成功", f"入库成功 ({'永久 RT 已激活' if has_rt else '仅 AT'})")))
                         success_count += 1
                     else:
                         self._log(f"  ✗ 服务端入库报错: {push_msg}")

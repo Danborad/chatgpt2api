@@ -2808,16 +2808,35 @@ class AccountService:
                     continue
                 current = self._accounts.get(access_token)
                 if current is None:
-                    fingerprint = self._access_token_fingerprint(access_token)
-                    if fingerprint in token_fingerprint_owners:
-                        # Persisted fingerprints preserve rotation lineage across restarts
-                        # without storing former access tokens.
-                        skipped += 1
-                        outcomes_by_token[access_token] = "skipped"
-                        continue
-                    added += 1
-                    outcomes_by_token[access_token] = "added"
-                    current = {"created_at": self._now()}
+                    # 检查是否为已有账号重新登录换取新 Token（同邮箱替换，无缝升级 RT）
+                    incoming_email = str(payload.get("email") or "").strip().lower()
+                    existing_same_email_token = None
+                    if incoming_email:
+                        existing_same_email_token = next(
+                            (
+                                tok for tok, acc in self._accounts.items()
+                                if str(acc.get("email") or "").strip().lower() == incoming_email
+                                and tok != access_token
+                            ),
+                            None
+                        )
+                    if existing_same_email_token:
+                        # 找到同邮箱旧账号：迁移历史、保留 management_id 并退休旧 Token
+                        current = self._accounts.pop(existing_same_email_token, None) or {}
+                        self._token_aliases[existing_same_email_token] = access_token
+                        added += 1
+                        outcomes_by_token[access_token] = "added"
+                    else:
+                        fingerprint = self._access_token_fingerprint(access_token)
+                        if fingerprint in token_fingerprint_owners:
+                            # Persisted fingerprints preserve rotation lineage across restarts
+                            # without storing former access tokens.
+                            skipped += 1
+                            outcomes_by_token[access_token] = "skipped"
+                            continue
+                        added += 1
+                        outcomes_by_token[access_token] = "added"
+                        current = {"created_at": self._now()}
                 else:
                     skipped += 1
                     outcomes_by_token[access_token] = "skipped"

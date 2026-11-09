@@ -475,32 +475,67 @@ async def perform_windows_login(
             if callback_url:
                 code = parse_qs(urlparse(callback_url).query).get("code", [""])[0]
                 if code:
-                    token_req = urllib.request.Request(
-                        "https://auth.openai.com/api/accounts/oauth/token",
-                        headers={
-                            "Content-Type": "application/json",
-                            "User-Agent": context_kwargs["user_agent"],
-                            "Referer": "https://platform.openai.com/",
-                            "Origin": "https://platform.openai.com",
-                        },
-                        data=json.dumps({
+                    # 使用浏览器原生上下文直接发起 fetch，继承浏览器真实 TLS 指纹与会话，确保换取带长期离线权限的永久 Refresh Token
+                    try:
+                        token_res = await page.evaluate("""async (payload) => {
+                            try {
+                                const res = await fetch("https://auth.openai.com/api/accounts/oauth/token", {
+                                    method: "POST",
+                                    headers: {
+                                        "Content-Type": "application/json",
+                                        "Origin": "https://platform.openai.com",
+                                        "Referer": "https://platform.openai.com/"
+                                    },
+                                    body: JSON.stringify(payload)
+                                });
+                                return await res.json();
+                            } catch (e) {
+                                return { error: String(e) };
+                            }
+                        }""", {
                             "client_id": "app_2SKx67EdpoN0G6j64rFvigXD",
                             "code_verifier": verifier,
                             "grant_type": "authorization_code",
                             "code": code,
                             "redirect_uri": "https://platform.openai.com/auth/callback",
-                        }).encode(),
-                    )
-                    handlers = []
-                    if proxy:
-                        handlers.append(urllib.request.ProxyHandler({"https": proxy, "http": proxy}))
-                    opener = urllib.request.build_opener(*handlers)
-                    with opener.open(token_req, timeout=25) as resp:
-                        oauth_tokens = json.loads(resp.read().decode())
+                        })
+                        if isinstance(token_res, dict) and token_res.get("refresh_token"):
+                            oauth_tokens = token_res
+                    except Exception:
+                        pass
+
+                    if not oauth_tokens:
+                        try:
+                            token_req = urllib.request.Request(
+                                "https://auth.openai.com/api/accounts/oauth/token",
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "User-Agent": context_kwargs.get("user_agent", "Mozilla/5.0"),
+                                    "Referer": "https://platform.openai.com/",
+                                    "Origin": "https://platform.openai.com",
+                                },
+                                data=json.dumps({
+                                    "client_id": "app_2SKx67EdpoN0G6j64rFvigXD",
+                                    "code_verifier": verifier,
+                                    "grant_type": "authorization_code",
+                                    "code": code,
+                                    "redirect_uri": "https://platform.openai.com/auth/callback",
+                                }).encode(),
+                            )
+                            handlers = []
+                            if proxy:
+                                handlers.append(urllib.request.ProxyHandler({"https": proxy, "http": proxy}))
+                            opener = urllib.request.build_opener(*handlers)
+                            with opener.open(token_req, timeout=25) as resp:
+                                py_tokens = json.loads(resp.read().decode())
+                                if isinstance(py_tokens, dict) and py_tokens.get("refresh_token"):
+                                    oauth_tokens = py_tokens
+                        except Exception:
+                            pass
         except Exception:
             pass
 
-        final_access_token = web_access_token or (oauth_tokens.get("access_token") if oauth_tokens else "")
+        final_access_token = (oauth_tokens.get("access_token") if oauth_tokens else "") or web_access_token
         if not final_access_token:
             raise RuntimeError("登录成功但未能提取到有效的 Access Token")
 

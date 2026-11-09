@@ -49,12 +49,23 @@ class MultiServerDispatcher:
             existing_map[client.name] = client.fetch_existing_emails()
         return existing_map
 
+    def get_global_existing_accounts_map(self) -> dict[str, dict[str, Any]]:
+        """获取所有可用服务器已有账号的聚合映射 {email_lowercase: summary_dict}。"""
+        combined: dict[str, dict[str, Any]] = {}
+        for client in self.clients:
+            server_map = client.fetch_existing_accounts_map()
+            for em, info in server_map.items():
+                if em not in combined:
+                    combined[em] = info
+                else:
+                    # 若在任一服务器中已拥有有效 RT，以有效 RT 为准
+                    if info.get("can_refresh") or info.get("refresh_token_status") == "valid":
+                        combined[em] = info
+        return combined
+
     def get_global_existing_emails(self) -> set[str]:
         """获取所有可用服务器已有账号的并集，用于全局查重。"""
-        combined = set()
-        for client in self.clients:
-            combined.update(client.fetch_existing_emails())
-        return combined
+        return set(self.get_global_existing_accounts_map().keys())
 
     def pick_next_server(self) -> ChatGPT2APIClient:
         """根据策略选择本次要导入的目标服务器。"""
