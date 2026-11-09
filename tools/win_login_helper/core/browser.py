@@ -174,9 +174,10 @@ def parse_card_key_accounts(text: str) -> list[dict[str, str]]:
 
 
 BASE_STEALTH_JS = """
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en-US', 'en'] });
-Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+// 仅做最小且安全的辅助防检，绝不破坏 navigator.plugins 原型链
+if (!window.chrome) {
+    window.chrome = { runtime: {} };
+}
 """
 
 
@@ -229,7 +230,6 @@ async def perform_windows_login(
         context_kwargs: dict[str, Any] = {
             "locale": "zh-CN",
             "viewport": {"width": 1280, "height": 800},
-            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         }
         if proxy:
             context_kwargs["proxy"] = {"server": proxy}
@@ -267,14 +267,13 @@ async def perform_windows_login(
                     pass
 
             # 检查是否有 Cloudflare Turnstile 质询
-            if "cf_chl" in page.url or "Just a moment" in (await page.title()):
-                try:
-                    cf_frame = page.frame_locator('iframe[src*="cloudflare.com"]')
-                    cf_btn = cf_frame.locator('input[type="checkbox"], #challenge-stage')
-                    if await cf_btn.count() > 0:
-                        await cf_btn.first.click()
-                except Exception:
-                    pass
+            try:
+                cf_frame = page.frame_locator('iframe[src*="cloudflare.com"], iframe[src*="turnstile"]').first
+                cf_btn = cf_frame.locator('input[type="checkbox"], #challenge-stage, .ctp-checkbox-label')
+                if await cf_btn.count() > 0 and await cf_btn.first.is_visible():
+                    await cf_btn.first.click()
+            except Exception:
+                pass
 
             if time.time() - start_wait > 8 and "/auth" not in page.url:
                 try:
@@ -287,28 +286,28 @@ async def perform_windows_login(
         if not (await page.locator(email_input_sel).count() > 0 and await page.locator(email_input_sel).first.is_visible()):
             raise RuntimeError(f"未找到邮箱输入框，当前页面: {page.url} (title={await page.title()})")
 
-        # 2. 填写邮箱并提交
-        await page.locator(email_input_sel).first.fill(email)
-        await page.wait_for_timeout(300)
-        try:
-            await page.locator(email_input_sel).first.press("Enter")
-        except Exception:
-            pass
+        # 2. 填写邮箱并单次触发提交（避免并发冲突）
+        email_input = page.locator(email_input_sel).first
+        await email_input.fill(email)
+        await page.wait_for_timeout(500)
 
-        # 辅助点击提交按钮
-        try:
-            submit_loc = page.locator('button:has-text("继续"), button:has-text("Continue"), button[type="submit"]')
-            cnt = await submit_loc.count()
-            for idx in range(cnt):
-                btn = submit_loc.nth(idx)
-                if await btn.is_visible():
-                    aria = (await btn.get_attribute("aria-label") or "").strip()
-                    if "发送消息" in aria:
-                        continue
-                    await btn.click(timeout=1500)
-                    break
-        except Exception:
-            pass
+        submit_btn = page.locator('button:has-text("继续"), button:has-text("Continue"), button[type="submit"]')
+        clicked = False
+        cnt = await submit_btn.count()
+        for idx in range(cnt):
+            btn = submit_btn.nth(idx)
+            if await btn.is_visible():
+                aria = (await btn.get_attribute("aria-label") or "").strip()
+                if "发送消息" in aria:
+                    continue
+                await btn.click()
+                clicked = True
+                break
+        if not clicked:
+            try:
+                await email_input.press("Enter")
+            except Exception:
+                pass
 
         # 3. 等待密码输入框
         password_input_sel = 'input[type="password"], input[name="password"], input[name="current-password"]'
@@ -317,6 +316,19 @@ async def perform_windows_login(
             try:
                 if await page.locator(password_input_sel).count() > 0 and await page.locator(password_input_sel).first.is_visible():
                     break
+
+                # 自动检测并处理 Route Error
+                body_content = ""
+                try:
+                    body_content = await page.content()
+                except Exception:
+                    pass
+                if "Route Error" in body_content or "出错了" in body_content or "糟糕" in body_content:
+                    retry_btn = page.locator('button:has-text("重试"), button:has-text("Retry")')
+                    if await retry_btn.count() > 0 and await retry_btn.first.is_visible():
+                        await retry_btn.first.click()
+                        await page.wait_for_timeout(1500)
+
                 err_loc = page.locator('[role="alert"], .error, .text-danger, [data-testid="error"], #error-element-password, .ulp-alert-error')
                 if await err_loc.count() > 0 and await err_loc.first.is_visible():
                     err_msg = (await err_loc.first.text_content() or "").strip()
@@ -330,27 +342,28 @@ async def perform_windows_login(
         if not (await page.locator(password_input_sel).count() > 0 and await page.locator(password_input_sel).first.is_visible()):
             raise RuntimeError(f"未找到密码输入框，当前页面: {page.url} (title={await page.title()})")
 
-        # 4. 填写密码并提交
-        await page.locator(password_input_sel).first.fill(password)
-        await page.wait_for_timeout(300)
-        try:
-            await page.locator(password_input_sel).first.press("Enter")
-        except Exception:
-            pass
+        # 4. 填写密码并单次触发提交（彻底根除重复提交引发的 400 Route Error）
+        password_input = page.locator(password_input_sel).first
+        await password_input.fill(password)
+        await page.wait_for_timeout(600)
 
-        try:
-            submit_loc = page.locator('button[type="submit"], button:has-text("继续"), button:has-text("Continue"), button[name="action"][value="default"]')
-            cnt = await submit_loc.count()
-            for idx in range(cnt):
-                btn = submit_loc.nth(idx)
-                if await btn.is_visible():
-                    aria = (await btn.get_attribute("aria-label") or "").strip()
-                    if "发送消息" in aria:
-                        continue
-                    await btn.click(timeout=1500)
-                    break
-        except Exception:
-            pass
+        submit_btn = page.locator('button[type="submit"], button:has-text("继续"), button:has-text("Continue"), button:has-text("登录"), button:has-text("Log in"), button[name="action"][value="default"]')
+        clicked = False
+        cnt = await submit_btn.count()
+        for idx in range(cnt):
+            btn = submit_btn.nth(idx)
+            if await btn.is_visible():
+                aria = (await btn.get_attribute("aria-label") or "").strip()
+                if "发送消息" in aria:
+                    continue
+                await btn.click()
+                clicked = True
+                break
+        if not clicked:
+            try:
+                await password_input.press("Enter")
+            except Exception:
+                pass
 
         # 5. 等待 2FA 界面或直接跳转成功
         otp_sel = (
@@ -369,6 +382,19 @@ async def perform_windows_login(
                 if await page.locator(otp_sel).count() > 0 and await page.locator(otp_sel).first.is_visible():
                     mfa_needed = True
                     break
+
+                # 自动检测并处理 Route Error
+                body_content = ""
+                try:
+                    body_content = await page.content()
+                except Exception:
+                    pass
+                if "Route Error" in body_content or "出错了" in body_content or "糟糕" in body_content:
+                    retry_btn = page.locator('button:has-text("重试"), button:has-text("Retry")')
+                    if await retry_btn.count() > 0 and await retry_btn.first.is_visible():
+                        await retry_btn.first.click()
+                        await page.wait_for_timeout(1500)
+
                 err_loc = page.locator('[role="alert"], .error, #error-element-password, .ulp-alert-error, [data-testid="error"]')
                 if await err_loc.count() > 0 and await err_loc.first.is_visible():
                     err_msg = (await err_loc.first.text_content() or "").strip()
@@ -384,18 +410,27 @@ async def perform_windows_login(
             if not two_factor_secret:
                 raise RuntimeError("该账号已开启 2FA 双重认证，但卡密中未提供 2FA 密钥")
             totp = compute_totp(two_factor_secret)
-            await page.locator(otp_sel).first.fill(totp)
-            await page.wait_for_timeout(300)
-            try:
-                await page.locator(otp_sel).first.press("Enter")
-            except Exception:
-                pass
-            try:
-                submit_loc = page.locator('button[type="submit"], button:has-text("继续"), button:has-text("Continue")')
-                if await submit_loc.count() > 0 and await submit_loc.first.is_visible():
-                    await submit_loc.first.click(timeout=2000)
-            except Exception:
-                pass
+            otp_input = page.locator(otp_sel).first
+            await otp_input.fill(totp)
+            await page.wait_for_timeout(500)
+
+            submit_loc = page.locator('button[type="submit"], button:has-text("继续"), button:has-text("Continue"), button:has-text("验证"), button:has-text("Verify")')
+            clicked = False
+            cnt = await submit_loc.count()
+            for idx in range(cnt):
+                btn = submit_loc.nth(idx)
+                if await btn.is_visible():
+                    aria = (await btn.get_attribute("aria-label") or "").strip()
+                    if "发送消息" in aria:
+                        continue
+                    await btn.click()
+                    clicked = True
+                    break
+            if not clicked:
+                try:
+                    await otp_input.press("Enter")
+                except Exception:
+                    pass
 
         # 7. 等待完全进入 ChatGPT 主界面
         start_t = time.time()
