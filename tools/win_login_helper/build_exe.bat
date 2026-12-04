@@ -21,12 +21,10 @@ echo.
 echo 正在执行 PyInstaller 打包为独立的 Windows EXE 程序...
 echo.
 
-pyinstaller --noconfirm --onedir --windowed ^
-    --name "ChatGPT2API-LoginHelper" ^
-    --add-data "config.example.json;." ^
-    --add-data "accounts.txt;." ^
-    --add-data "core;core" ^
-    gui.py
+pyinstaller --noconfirm ChatGPT2API-LoginHelper.spec
+
+if exist "config.example.json" copy /Y "config.example.json" "dist\ChatGPT2API-LoginHelper\config.example.json" >nul
+if exist "README.md" copy /Y "README.md" "dist\ChatGPT2API-LoginHelper\README.md" >nul
 
 echo.
 echo =======================================================

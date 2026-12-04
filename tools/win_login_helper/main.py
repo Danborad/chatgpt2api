@@ -25,12 +25,13 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from core import append_success_account, format_card_line, get_app_base_dir
 from core.browser import parse_card_key_accounts, perform_windows_login
 from core.dispatcher import MultiServerDispatcher
 from core.proxy import derive_isolated_proxy
 
 console = Console()
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = get_app_base_dir(__file__)
 
 
 def load_config() -> dict:
@@ -58,7 +59,7 @@ def read_accounts_file(filename: str) -> str:
 
 def append_failed_account(filename: str, item: dict, reason: str) -> None:
     path = BASE_DIR / filename
-    card_line = f"{item['email']}----{item['password']}----{item.get('two_factor_secret', '')}"
+    card_line = format_card_line(item)
     with open(path, "a", encoding="utf-8") as f:
         f.write(f"{card_line}  # 失败原因: {reason}\n")
 
@@ -95,9 +96,14 @@ async def main() -> None:
         table.add_row(client.name, client.base_url, status_text)
 
     console.print(table)
-    if not has_online:
-        console.print("[bold red]没有可连通的 ChatGPT2API 服务器，请检查网络或地址配置！[/bold red]")
+    if not has_online or not dispatcher.active_clients():
+        console.print("[bold red]没有可连通且鉴权通过的 ChatGPT2API 服务器，请检查网络、地址或密钥配置！[/bold red]")
         return
+
+    if dispatcher.strategy == "single" and dispatcher.target_server_name:
+        if not any(c.name == dispatcher.target_server_name for c in dispatcher.active_clients()):
+            console.print(f"[bold red]指定的目标服务器 [{dispatcher.target_server_name}] 当前离线或密钥无效，任务终止！[/bold red]")
+            return
 
     # 2. 读取卡密并解析
     accounts_file = config.get("accounts_file", "accounts.txt")
@@ -113,7 +119,9 @@ async def main() -> None:
     # 3. 查重排重与 RT 状态核验
     force_rt_mode = config.get("force_relogin_rt", True)
     console.print(f"\n[bold]3. 正在比对服务器已存在账号，智能核验排重与 RT 状态 (强制换取永久RT: {force_rt_mode})...[/bold]")
-    existing_map = dispatcher.get_global_existing_accounts_map()
+    existing_map, fetch_errors = dispatcher.get_global_existing_accounts_with_errors()
+    for err in fetch_errors:
+        console.print(f"  [yellow]⚠ 拉取已有账号失败 -> {err}[/yellow]")
     console.print(f"服务器端目前共记录有效账号：[cyan]{len(existing_map)}[/cyan] 个")
 
     pending_accounts: list[dict] = []
@@ -145,8 +153,9 @@ async def main() -> None:
     strategy_desc = "均匀轮流分发 (Round-Robin)" if dispatcher.strategy == "round_robin" else f"指定单机导入 ({dispatcher.target_server_name})"
     console.print(f"当前分发策略：[cyan]{strategy_desc}[/cyan]")
 
-    # 清空或准备失败记录文件
+    # 清空或准备失败记录文件；成功记录文件采用追加留存
     failed_file = config.get("failed_file", "failed_accounts.txt")
+    success_file_path = BASE_DIR / str(config.get("success_file") or "success_accounts.txt")
     if Path(BASE_DIR / failed_file).exists():
         try:
             os.remove(BASE_DIR / failed_file)
@@ -188,12 +197,14 @@ async def main() -> None:
                 }
                 ok, push_msg = target_server.push_account(direct_payload)
                 if ok:
+                    append_success_account(success_file_path, direct_payload, server_name=target_server.name, note="自带AT直入(无RT)")
                     console.print(f"  [bold green]★ 自带 AT 极速入库成功: {push_msg} (0 秒，注: 无 RT 无法自动续期)[/bold green]")
                     success_count += 1
                     continue
                 console.print(f"  [yellow]自带 AT 入库未通过 ({push_msg})，自动转入启动浏览器登录授权...[/yellow]")
 
             logged_payload = None
+            fallback_payload = None
             last_err = ""
 
             for attempt in range(1, max_retries + 1):
@@ -211,7 +222,14 @@ async def main() -> None:
                         two_factor_secret=secret,
                         proxy=acc_proxy,
                         browser_config=browser_cfg,
+                        log_cb=lambda msg: console.print(f"  [dim]{msg}[/dim]"),
                     )
+                    if force_rt_mode and not payload.get("refresh_token") and attempt < max_retries:
+                        fallback_payload = payload
+                        last_err = payload.get("_rt_error") or "未获取到永久 RT"
+                        console.print(f"  [yellow]已拿到 AT 但未拿到永久 RT ({last_err})，尝试更换代理重试...[/yellow]")
+                        await asyncio.sleep(2)
+                        continue
                     logged_payload = payload
                     break
                 except Exception as exc:
@@ -221,13 +239,23 @@ async def main() -> None:
                         console.print("  [dim]正在更换全新代理会话并在 3 秒后重试...[/dim]")
                         await asyncio.sleep(3)
 
+            if logged_payload is None and fallback_payload is not None:
+                console.print("  [yellow]重试仍未换出 RT，使用已获取的 Web AT 保底入库...[/yellow]")
+                logged_payload = fallback_payload
+
             if logged_payload is not None:
                 # 登录成功，推送到目标服务端
                 console.print("  [green]✓ 浏览器登录授权成功，正在上传至 ChatGPT2API 服务端...[/green]")
                 ok, push_msg = target_server.push_account(logged_payload)
                 if ok:
                     has_rt = bool(logged_payload.get("refresh_token"))
-                    rt_tag = "[永久 RT 已激活 (可自动续期)]" if has_rt else "[未获取到 RT (仅 AT)]"
+                    rt_tag = "[永久 RT 已激活 (可自动续期)]" if has_rt else f"[未获取到 RT (仅 AT: {logged_payload.get('_rt_error') or '原因未知'})]"
+                    append_success_account(
+                        success_file_path,
+                        logged_payload,
+                        server_name=target_server.name,
+                        note=f"{'永久RT有效' if has_rt else '仅AT'} | 套餐: {logged_payload.get('plan_type') or 'free'}",
+                    )
                     console.print(f"  [bold green]★ 成功入库: {push_msg} | {rt_tag} (Plan: {logged_payload.get('plan_type')})[/bold green]")
                     success_count += 1
                 else:
@@ -252,6 +280,8 @@ async def main() -> None:
     summary_table.add_row("登录失败账号", f"[bold red]{failed_count}[/bold red]")
     console.print(summary_table)
 
+    if success_count > 0:
+        console.print(f"\n[bold green]已将成功账号(账号----密码----2FA)记录至: [cyan]{success_file_path}[/cyan][/bold green]")
     if failed_count > 0:
         console.print(f"\n[bold yellow]已将所有失败账号及原因归档至: [cyan]{failed_file}[/cyan][/bold yellow]")
         console.print("[dim]提示：您可以排查原因后，直接将失败文件内容重新粘贴进 accounts.txt 再次运行。[/dim]")

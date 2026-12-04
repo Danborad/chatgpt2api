@@ -30,19 +30,30 @@ class ChatGPT2APIClient:
         return headers
 
     def test_connection(self) -> tuple[bool, str]:
-        """测试服务器是否在线且密钥有效。"""
+        """测试服务器是否在线且管理员密钥有效。"""
         try:
             resp = requests.get(f"{self.base_url}/version", headers=self.headers, timeout=10)
-            if resp.status_code == 200:
-                ver_info = resp.json()
-                ver = ver_info.get("version", "unknown")
-                return True, f"在线 (v{ver})"
-            return False, f"HTTP {resp.status_code}"
+            if resp.status_code != 200:
+                return False, f"HTTP {resp.status_code}"
+            ver = (resp.json() or {}).get("version", "unknown")
+
+            # 进一步校验管理员密钥权限（/version 不校验 auth_key）
+            auth_resp = requests.get(
+                f"{self.base_url}/api/accounts",
+                headers=self.headers,
+                params={"page": 1, "page_size": 1, "status": "all"},
+                timeout=10,
+            )
+            if auth_resp.status_code in (401, 403):
+                return False, f"密钥无效 (HTTP {auth_resp.status_code})"
+            if auth_resp.status_code != 200:
+                return False, f"接口异常 (HTTP {auth_resp.status_code})"
+            return True, f"在线且鉴权通过 (v{ver})"
         except Exception as exc:
             return False, f"连接失败: {exc}"
 
-    def fetch_existing_accounts_map(self) -> dict[str, dict[str, Any]]:
-        """分页获取服务器中已有的全部账号信息映射 {email_lowercase: summary_dict}。"""
+    def fetch_existing_accounts_result(self) -> tuple[dict[str, dict[str, Any]], str]:
+        """分页获取服务器中已有的全部账号映射，返回 (accounts_map, error_message)。"""
         existing: dict[str, dict[str, Any]] = {}
         page = 1
         page_size = 500
@@ -56,7 +67,7 @@ class ChatGPT2APIClient:
                     timeout=15,
                 )
                 if resp.status_code != 200:
-                    break
+                    return existing, f"HTTP {resp.status_code}: {resp.text[:120]}"
 
                 data = resp.json() or {}
                 items = data.get("items") or data.get("accounts") or []
@@ -74,9 +85,14 @@ class ChatGPT2APIClient:
                     break
 
                 page += 1
-            except Exception:
-                break
+            except Exception as exc:
+                return existing, str(exc)
 
+        return existing, ""
+
+    def fetch_existing_accounts_map(self) -> dict[str, dict[str, Any]]:
+        """分页获取服务器中已有的全部账号信息映射 {email_lowercase: summary_dict}。"""
+        existing, _ = self.fetch_existing_accounts_result()
         return existing
 
     def fetch_existing_emails(self) -> set[str]:
@@ -90,8 +106,9 @@ class ChatGPT2APIClient:
     ) -> tuple[bool, str]:
         """将成功登录的账号凭据上传至服务端数据库。"""
         target_group = group_id if group_id is not None else self.target_group_id
+        clean_account = {k: v for k, v in account_payload.items() if not str(k).startswith("_")}
         payload = {
-            "accounts": [account_payload],
+            "accounts": [clean_account],
             "tokens": [],
             "target_group_id": target_group,
             "sync_after_import": True,
